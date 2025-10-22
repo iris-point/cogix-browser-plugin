@@ -12,6 +12,7 @@
 import { validateProjectSelection } from '../lib/projectValidation'
 import { eyeTrackerState } from '../lib/eyeTrackerState'
 import { eventTracker, UserEvent, TimelineEvent } from '../lib/eventTracker'
+import { screenToViewportMapper } from './screen-to-viewport-mapper'
 
 // ============================================================================
 // State Management
@@ -1150,22 +1151,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 })
 
-// Smoothing filter for gaze data
+// Optimized smoothing filter for low-latency gaze data
 const gazeSmoothing = {
   // Buffer for moving average filter (stores last N points)
   buffer: [] as Array<{x: number, y: number}>,
-  bufferSize: 5, // Number of points to average (adjustable)
+  bufferSize: 2, // Reduced for lower latency (was 5)
 
   // Grid-based stabilization (similar to eyeTraceWebV2.2)
   gridDivisions: 5, // 5x5 grid
-  gridStabilization: true, // Enable/disable grid snapping
+  gridStabilization: false, // Disabled for lower latency (was true)
   gridThreshold: 0.02, // Threshold for grid snapping (2% of screen)
 
   // Kalman filter state (for advanced smoothing)
   kalmanX: { estimate: 0, errorEstimate: 1 },
   kalmanY: { estimate: 0, errorEstimate: 1 },
-  kalmanQ: 0.001, // Process noise
-  kalmanR: 0.01,  // Measurement noise
+  kalmanQ: 0.01, // Increased process noise for less smoothing (was 0.001)
+  kalmanR: 0.001,  // Decreased measurement noise for more responsiveness (was 0.01)
 
   // Add point and get smoothed result
   addPoint(x: number, y: number): {x: number, y: number} {
@@ -1240,18 +1241,68 @@ const gazeSmoothing = {
   }
 }
 
-function handleGazeData(data: any) {
-  // Apply smoothing filter
-  const smoothedPoint = gazeSmoothing.addPoint(data.x, data.y)
+// Optimize rendering with requestAnimationFrame
+let pendingGazeUpdate: { x: number; y: number; rawX?: number; rawY?: number } | null = null
+let animationFrameId: number | null = null
 
-  // Store raw data for recording (with smoothed values as well)
+function renderGazePoint() {
+  if (pendingGazeUpdate) {
+    const { x, y, rawX, rawY } = pendingGazeUpdate
+    updateGazeVisualization(x, y, rawX, rawY)
+    pendingGazeUpdate = null
+  }
+  animationFrameId = null
+}
+
+// Track last gaze data time for no-eyes detection
+let lastGazeDataTime = Date.now()
+let noEyesDetected = false
+
+function handleGazeData(data: any) {
+  // Calculate message latency using Date.now() for cross-context compatibility
+  const contentTimestamp = Date.now()
+  let messageLatency = 0
+
+  // Update last gaze data time
+  lastGazeDataTime = contentTimestamp
+  noEyesDetected = false
+
+  if (data.backgroundTimestamp) {
+    messageLatency = contentTimestamp - data.backgroundTimestamp
+
+    // Keep history of latencies
+    latencyHistory.push(messageLatency)
+    if (latencyHistory.length > maxLatencyHistory) {
+      latencyHistory.shift()
+    }
+  }
+
+  // BYPASS SMOOTHING - Use raw data directly for zero latency
+  const rawPoint = { x: data.x, y: data.y }
+
+  // Log every 60th gaze data to avoid spam
+  if (Math.random() < 0.017) {
+    console.log('[Gaze Data] Received:', {
+      x: data.x,
+      y: data.y,
+      leftEye: data.leftEye,
+      rightEye: data.rightEye,
+      latency: messageLatency,
+      showGazePoint
+    })
+  }
+
+  // Update debug overlay
+  updateDebugOverlay(data.x, data.y, messageLatency)
+
+  // Store raw data for recording
   if (isRecording && recordingStartTime) {
     const gazePoint = {
       timestamp: Date.now() - recordingStartTime,
       x: data.x,  // Raw x
       y: data.y,  // Raw y
-      smoothedX: smoothedPoint.x,  // Smoothed x
-      smoothedY: smoothedPoint.y,  // Smoothed y
+      smoothedX: data.x,  // No smoothing - same as raw
+      smoothedY: data.y,  // No smoothing - same as raw
       leftEye: data.leftEye,
       rightEye: data.rightEye
     }
@@ -1264,9 +1315,13 @@ function handleGazeData(data: any) {
     }
   }
 
-  // Update gaze visualization with both smoothed and raw data
+  // Direct update without smoothing or queueing for MINIMUM latency
   if (showGazePoint) {
-    updateGazeVisualization(smoothedPoint.x, smoothedPoint.y, data.x, data.y)
+    // Skip requestAnimationFrame for absolute minimum latency
+    // Direct DOM manipulation on every update
+    updateGazeVisualization(data.x, data.y, data.x, data.y)
+  } else {
+    console.log('[Gaze] showGazePoint is false, not updating visualization')
   }
 }
 
@@ -1274,11 +1329,106 @@ function handleGazeData(data: any) {
 let rawGazeElement: HTMLDivElement | null = null
 let gazeLegendElement: HTMLDivElement | null = null
 
+// Debug elements for timing and coordinates
+let debugOverlay: HTMLDivElement | null = null
+let latencyHistory: number[] = []
+const maxLatencyHistory = 30 // Keep last 30 measurements
+
+// Update debug overlay with coordinates and latency
+function updateDebugOverlay(x: number, y: number, latency: number) {
+  if (!debugOverlay) {
+    debugOverlay = document.createElement('div')
+    debugOverlay.id = 'cogix-debug-overlay'
+    debugOverlay.style.cssText = `
+      position: fixed;
+      top: 10px;
+      right: 10px;
+      background: rgba(0, 0, 0, 0.85);
+      color: #00ff00;
+      padding: 15px;
+      border-radius: 8px;
+      font-family: 'Courier New', monospace;
+      font-size: 12px;
+      z-index: 2147483647;
+      min-width: 300px;
+      border: 1px solid #00ff00;
+      box-shadow: 0 0 10px rgba(0, 255, 0, 0.3);
+      backdrop-filter: blur(5px);
+    `
+    document.body.appendChild(debugOverlay)
+  }
+
+  // Calculate average latency
+  const avgLatency = latencyHistory.length > 0
+    ? latencyHistory.reduce((a, b) => a + b, 0) / latencyHistory.length
+    : 0
+
+  // Get coordinate mappings using improved mapper
+  const coords = screenToViewportMapper.map(x, y, { clamp: false })
+  const calibStatus = screenToViewportMapper.getCalibrationStatus()
+
+  debugOverlay.innerHTML = `
+    <div style="font-weight: bold; margin-bottom: 10px; color: #ff6b35;">
+      🎯 GAZE DEBUG INFO (Auto-Calibrated)
+    </div>
+
+    <div style="margin-bottom: 8px; border-bottom: 1px solid #333; padding-bottom: 8px;">
+      <strong style="color: #fff;">📊 LATENCY</strong><br>
+      Current: <span style="color: ${latency > 10 ? '#ff0000' : '#00ff00'}">${latency.toFixed(2)}ms</span><br>
+      Average: <span style="color: ${avgLatency > 10 ? '#ffff00' : '#00ff00'}">${avgLatency.toFixed(2)}ms</span><br>
+      Samples: ${latencyHistory.length}
+    </div>
+
+    <div style="margin-bottom: 8px; border-bottom: 1px solid #333; padding-bottom: 8px;">
+      <strong style="color: #fff;">🎯 CALIBRATION</strong><br>
+      Status: <span style="color: ${calibStatus.calibrated ? '#00ff00' : '#ffff00'}">${calibStatus.calibrated ? 'Calibrated' : 'Need mouse move'}</span><br>
+      dx: ${calibStatus.dx !== null ? calibStatus.dx.toFixed(1) : '—'}<br>
+      dy: ${calibStatus.dy !== null ? calibStatus.dy.toFixed(1) : '—'}
+    </div>
+
+    <div style="margin-bottom: 8px; border-bottom: 1px solid #333; padding-bottom: 8px;">
+      <strong style="color: #fff;">📍 INPUT (0-1)</strong><br>
+      X: ${x.toFixed(4)}<br>
+      Y: ${y.toFixed(4)}
+    </div>
+
+    <div style="margin-bottom: 8px; border-bottom: 1px solid #333; padding-bottom: 8px;">
+      <strong style="color: #fff;">🖥️ SCREEN</strong><br>
+      Size: ${screen.width} × ${screen.height} px<br>
+      DPR: ${window.devicePixelRatio.toFixed(2)}
+    </div>
+
+    <div style="margin-bottom: 8px; border-bottom: 1px solid #333; padding-bottom: 8px;">
+      <strong style="color: #fff;">🪟 CLIENT/VIEWPORT</strong><br>
+      Client: (${coords.clientX.toFixed(0)}, ${coords.clientY.toFixed(0)})<br>
+      Viewport: ${window.innerWidth} × ${window.innerHeight}<br>
+      In View: <span style="color: ${coords.inViewport ? '#00ff00' : '#ff0000'}">${coords.inViewport}</span>
+    </div>
+
+    <div style="margin-bottom: 8px; border-bottom: 1px solid #333; padding-bottom: 8px;">
+      <strong style="color: #fff;">📄 PAGE</strong><br>
+      Page: (${coords.pageX.toFixed(0)}, ${coords.pageY.toFixed(0)})<br>
+      Scroll: (${window.scrollX}, ${window.scrollY})
+    </div>
+
+    <div>
+      <strong style="color: #fff;">📐 VIEWPORT 0-1</strong><br>
+      X: ${coords.viewport01.x.toFixed(3)}<br>
+      Y: ${coords.viewport01.y.toFixed(3)}<br>
+      Fullscreen: ${!!document.fullscreenElement}
+    </div>
+  `
+}
+
 // Clean up gaze visualization elements
 function cleanupGazeVisualization() {
   if (gazeOverlayElement) {
     gazeOverlayElement.remove()
     gazeOverlayElement = null
+  }
+  if (coordsDisplayElement) {
+    coordsDisplayElement.remove()
+    coordsDisplayElement = null
   }
   if (rawGazeElement) {
     rawGazeElement.remove()
@@ -1290,42 +1440,68 @@ function cleanupGazeVisualization() {
   }
 }
 
+// Additional element for coordinate display
+let coordsDisplayElement: HTMLDivElement | null = null
+
 function updateGazeVisualization(x: number, y: number, rawX?: number, rawY?: number) {
-  // Create smoothed gaze point element (main red dot)
+  // Use the improved screen-to-viewport mapper with auto-calibration
+  const coords = screenToViewportMapper.map(x, y, { clamp: false })
+
+  // Only show gaze point if it's in viewport
+  if (!coords.inViewport) {
+    if (gazeOverlayElement) {
+      gazeOverlayElement.style.display = 'none'
+    }
+    if (coordsDisplayElement) {
+      coordsDisplayElement.style.display = 'none'
+    }
+    return
+  }
+
+  // Create gaze point element as a simple div
   if (!gazeOverlayElement) {
+    console.log('[Gaze Viz] Creating gaze overlay element')
     gazeOverlayElement = document.createElement('div')
     gazeOverlayElement.id = 'cogix-gaze-point'
+
+    // Simple div with absolute positioning
     gazeOverlayElement.style.cssText = `
-      position: fixed;
+      position: absolute;
       width: 20px;
       height: 20px;
       border-radius: 50%;
-      background: radial-gradient(circle, rgba(255,107,53,0.8) 0%, rgba(255,138,101,0.4) 50%, transparent 70%);
-      border: 2px solid rgba(255,107,53,0.6);
+      background: rgba(255, 107, 53, 0.8);
+      border: 2px solid rgba(255, 255, 255, 0.9);
+      box-shadow: 0 0 10px rgba(255, 107, 53, 0.6), 0 0 20px rgba(255, 107, 53, 0.3);
       pointer-events: none;
       z-index: 2147483646;
       transform: translate(-50%, -50%);
     `
     document.body.appendChild(gazeOverlayElement)
+    console.log('[Gaze Viz] Gaze overlay element created and added to DOM')
   }
 
-  // Create raw average position element (semi-transparent blue dot - like eyeImagePOS in eyeTraceWebV2.2)
-  if (!rawGazeElement && rawX !== undefined && rawY !== undefined) {
-    rawGazeElement = document.createElement('div')
-    rawGazeElement.id = 'cogix-gaze-raw'
-    rawGazeElement.style.cssText = `
-      position: fixed;
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: rgba(255, 184, 151, 0.3);
-      border: 1px solid rgba(255, 184, 151, 0.5);
+  // Create coordinate display element
+  if (!coordsDisplayElement) {
+    coordsDisplayElement = document.createElement('div')
+    coordsDisplayElement.id = 'cogix-coords-display'
+    coordsDisplayElement.style.cssText = `
+      position: absolute;
+      background: rgba(0, 0, 0, 0.8);
+      color: #00ff00;
+      padding: 4px 8px;
+      border-radius: 4px;
+      font-family: 'Courier New', monospace;
+      font-size: 11px;
       pointer-events: none;
       z-index: 2147483645;
-      transform: translate(-50%, -50%);
+      white-space: nowrap;
+      border: 1px solid rgba(0, 255, 0, 0.3);
     `
-    document.body.appendChild(rawGazeElement)
+    document.body.appendChild(coordsDisplayElement)
   }
+
+  // Remove raw gaze element for now - focusing on main gaze point only
 
   // Create legend for gaze visualization (optional, shows what each dot means)
   if (!gazeLegendElement && gazeSmoothing.gridStabilization) {
@@ -1353,49 +1529,55 @@ function updateGazeVisualization(x: number, y: number, rawX?: number, rawY?: num
     document.body.appendChild(gazeLegendElement)
   }
   
-  // Convert normalized coordinates (0-1) to screen pixels
-  // The eye tracker sends normalized coordinates based on actual screen resolution
-  const screenWidth = window.screen.width
-  const screenHeight = window.screen.height
-  
-  // For storage, use actual screen coordinates
-  let screenX = x * screenWidth;
-  let screenY = y * screenHeight;
-  
-  // Check if coordinates are normalized (between 0 and 1)
-  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) {
-    screenX = x * screenWidth
-    screenY = y * screenHeight
-  }
-  
-  // For display in browser viewport, we need to adjust for viewport position
-  // The browser viewport might be offset from screen origin (0,0)
-  // and might be smaller than the full screen
-  const viewportX = (screenX / screenWidth) * window.innerWidth
-  const viewportY = (screenY / screenHeight) * window.innerHeight
-  
-  // Position smoothed gaze point (red dot)
-  gazeOverlayElement.style.left = `${viewportX}px`
-  gazeOverlayElement.style.top = `${viewportY}px`
-  gazeOverlayElement.style.display = showGazePoint ? 'block' : 'none'
+  // Simple absolute positioning - much simpler than transforms
+  if (gazeOverlayElement && showGazePoint) {
+    // Add page scroll offset to convert client coords to page coords
+    const pageX = coords.clientX + window.pageXOffset
+    const pageY = coords.clientY + window.pageYOffset
 
-  // Position raw average point (blue dot) if provided
-  if (rawGazeElement && rawX !== undefined && rawY !== undefined) {
-    // Calculate raw position
-    let rawScreenX = rawX * screenWidth
-    let rawScreenY = rawY * screenHeight
+    // Use left/top positioning with translate for centering
+    gazeOverlayElement.style.left = `${pageX}px`
+    gazeOverlayElement.style.top = `${pageY}px`
+    gazeOverlayElement.style.display = 'block'
 
-    if (rawX >= 0 && rawX <= 1 && rawY >= 0 && rawY <= 1) {
-      rawScreenX = rawX * screenWidth
-      rawScreenY = rawY * screenHeight
+    // Update coordinate display
+    if (coordsDisplayElement && showCoordinates) {
+      // Position the coords display near the gaze point (offset to avoid overlap)
+      coordsDisplayElement.style.left = `${pageX + 20}px`
+      coordsDisplayElement.style.top = `${pageY - 10}px`
+      coordsDisplayElement.style.display = 'block'
+
+      // Update the coordinate text
+      const calibStatus = screenToViewportMapper.getCalibrationStatus()
+
+      // Check if we have eye data
+      const hasLeftEye = rawX !== undefined && rawY !== undefined
+      const eyeStatus = hasLeftEye ? '👁️' : '👁️👁️'
+
+      coordsDisplayElement.innerHTML = `
+        <div>X: ${coords.clientX.toFixed(0)}, Y: ${coords.clientY.toFixed(0)}</div>
+        <div style="font-size: 10px; color: ${calibStatus.calibrated ? '#0f0' : '#ff0'}">
+          ${calibStatus.calibrated ? '✓ CAL' : '⚠ UNCAL'} ${eyeStatus}
+        </div>
+      `
+    } else if (coordsDisplayElement) {
+      coordsDisplayElement.style.display = 'none'
     }
 
-    const rawViewportX = (rawScreenX / screenWidth) * window.innerWidth
-    const rawViewportY = (rawScreenY / screenHeight) * window.innerHeight
-
-    rawGazeElement.style.left = `${rawViewportX}px`
-    rawGazeElement.style.top = `${rawViewportY}px`
-    rawGazeElement.style.display = showGazePoint ? 'block' : 'none'
+    // Log occasionally for debugging
+    if (Math.random() < 0.017) {
+      console.log('[Gaze Viz] Position:', {
+        pageX: pageX.toFixed(0),
+        pageY: pageY.toFixed(0),
+        clientX: coords.clientX.toFixed(0),
+        clientY: coords.clientY.toFixed(0)
+      })
+    }
+  } else if (gazeOverlayElement) {
+    gazeOverlayElement.style.display = 'none'
+    if (coordsDisplayElement) {
+      coordsDisplayElement.style.display = 'none'
+    }
   }
 }
 
@@ -1422,27 +1604,9 @@ function handleCalibrationComplete(result: any) {
   // Start showing gaze point automatically
   showGazePoint = true
   chrome.storage.local.set({ showGazePoint: true })
-  
-  // Ensure gaze overlay element exists
-  if (!gazeOverlayElement) {
-    gazeOverlayElement = document.createElement('div')
-    gazeOverlayElement.id = 'cogix-gaze-point'
-    gazeOverlayElement.style.cssText = `
-      position: fixed;
-      width: 20px;
-      height: 20px;
-      border-radius: 50%;
-      background: radial-gradient(circle, rgba(255,107,53,0.8) 0%, rgba(255,138,101,0.4) 50%, transparent 70%);
-      border: 2px solid rgba(255,107,53,0.6);
-      pointer-events: none;
-      z-index: 2147483646;
-      transform: translate(-50%, -50%);
-      transition: none;
-      display: block;
-    `
-    document.body.appendChild(gazeOverlayElement)
-    console.log('✅ Created gaze overlay element')
-  }
+
+  // Element will be created in updateGazeVisualization when first gaze data arrives
+  console.log('✅ Gaze visualization enabled, element will be created on first update')
   
   const gazeToggleButton = document.getElementById('cogix-gaze-toggle') as HTMLButtonElement
   if (gazeToggleButton) {
@@ -1581,8 +1745,9 @@ async function startCalibration() {
   
   calibrationUI.appendChild(canvas)
   
-  // Add instructions overlay
+  // Add initial instructions overlay
   const instructions = document.createElement('div')
+  instructions.id = 'calibration-instructions'
   instructions.style.cssText = `
     position: absolute;
     top: 50%;
@@ -1591,16 +1756,50 @@ async function startCalibration() {
     color: white;
     font-family: -apple-system, BlinkMacSystemFont, sans-serif;
     text-align: center;
-    pointer-events: none;
-    z-index: 1;
+    z-index: 2;
+    padding: 40px;
+    background: rgba(0, 0, 0, 0.7);
+    border-radius: 20px;
+    backdrop-filter: blur(10px);
+    max-width: 600px;
   `
   instructions.innerHTML = `
-    <h2 style="font-size: 32px; margin-bottom: 20px;">Eye Tracker Calibration</h2>
-    <p style="font-size: 20px; margin-bottom: 15px;">Follow the dots with your eyes</p>
-    <p style="font-size: 16px; opacity: 0.7;">Press ESC to cancel</p>
+    <h2 style="font-size: 32px; margin-bottom: 25px; color: #4CAF50;">Eye Tracker Calibration</h2>
+    <div style="margin-bottom: 30px;">
+      <p style="font-size: 20px; margin-bottom: 15px; line-height: 1.5;">
+        You will see <strong>5 green dots</strong> appear on the screen
+      </p>
+      <p style="font-size: 18px; margin-bottom: 15px; opacity: 0.9; line-height: 1.5;">
+        <strong>Look directly at each dot</strong> and keep looking at it for 3 seconds
+      </p>
+      <p style="font-size: 16px; opacity: 0.8; line-height: 1.5;">
+        The dot will show a countdown timer. Wait until it moves to the next position.
+      </p>
+    </div>
+    <div style="margin-top: 30px;">
+      <p style="font-size: 14px; opacity: 0.6;">Starting calibration in <span id="countdown">3</span> seconds...</p>
+      <p style="font-size: 14px; opacity: 0.5; margin-top: 10px;">Press ESC anytime to cancel</p>
+    </div>
   `
-  
+
   calibrationUI.appendChild(instructions)
+
+  // Start countdown before calibration
+  let countdown = 3
+  const countdownElement = instructions.querySelector('#countdown')
+  const countdownInterval = setInterval(() => {
+    countdown--
+    if (countdownElement) {
+      countdownElement.textContent = countdown.toString()
+    }
+    if (countdown <= 0) {
+      clearInterval(countdownInterval)
+      // Hide instructions after countdown
+      setTimeout(() => {
+        instructions.style.display = 'none'
+      }, 500)
+    }
+  }, 1000)
   
   document.body.appendChild(calibrationUI)
   isCalibrating = true
@@ -1643,60 +1842,122 @@ function stopCalibration() {
 
 function showCalibrationPoint(point: { x: number; y: number; index: number; total: number }) {
   console.log('Showing calibration point:', point)
-  
+
   const canvas = document.getElementById('cogix-calibration-canvas') as HTMLCanvasElement
   if (!canvas) {
     console.error('Calibration canvas not found')
     return
   }
-  
+
   const ctx = canvas.getContext('2d')
   if (!ctx) return
-  
+
   // Clear canvas
   ctx.clearRect(0, 0, canvas.width, canvas.height)
-  
+
   // Convert normalized coordinates to screen coordinates
   const screenX = point.x * canvas.width
   const screenY = point.y * canvas.height
-  
-  // Draw calibration point with animation
+
+  // Draw countdown timer around the point
+  let startTime = Date.now()
+  const duration = 3000 // 3 seconds per point
+
   const drawPoint = () => {
     if (!isCalibrating) return
-    
+
     ctx.clearRect(0, 0, canvas.width, canvas.height)
-    
-    const pointSize = 20
-    const animationTime = Date.now() / 1000
-    const pulseScale = 1 + Math.sin(animationTime * 4) * 0.2
-    
-    // Outer circle (pulsing)
-    ctx.beginPath()
-    ctx.arc(screenX, screenY, pointSize * pulseScale, 0, Math.PI * 2)
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.3)'
-    ctx.fill()
-    
-    // Middle circle
-    ctx.beginPath()
-    ctx.arc(screenX, screenY, pointSize * 0.7, 0, Math.PI * 2)
+
+    const elapsed = Date.now() - startTime
+    const progress = Math.min(elapsed / duration, 1)
+
+    // Draw instructions at the top
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.8)'
+    ctx.font = '24px -apple-system, BlinkMacSystemFont, sans-serif'
+    ctx.textAlign = 'center'
+    ctx.fillText(`Look at the green dot`, canvas.width / 2, 60)
+
+    ctx.font = '18px -apple-system, BlinkMacSystemFont, sans-serif'
     ctx.fillStyle = 'rgba(255, 255, 255, 0.6)'
-    ctx.fill()
-    
-    // Inner dot
+    ctx.fillText(`Point ${point.index + 1} of ${point.total}`, canvas.width / 2, 90)
+
+    // Draw the calibration point
+    const pointSize = 25
+    const animationTime = Date.now() / 1000
+    const pulseScale = 1 + Math.sin(animationTime * 3) * 0.15
+
+    // Outer glow effect
+    const gradient = ctx.createRadialGradient(screenX, screenY, 0, screenX, screenY, pointSize * 2)
+    gradient.addColorStop(0, 'rgba(76, 175, 80, 0.8)')
+    gradient.addColorStop(0.5, 'rgba(76, 175, 80, 0.3)')
+    gradient.addColorStop(1, 'rgba(76, 175, 80, 0)')
+    ctx.fillStyle = gradient
     ctx.beginPath()
-    ctx.arc(screenX, screenY, pointSize * 0.3, 0, Math.PI * 2)
-    ctx.fillStyle = '#fff'
+    ctx.arc(screenX, screenY, pointSize * 2 * pulseScale, 0, Math.PI * 2)
     ctx.fill()
-    
-    // Update progress text
-    const instructions = calibrationUI?.querySelector('p:last-child')
-    if (instructions) {
-      instructions.textContent = `Point ${point.index + 1} of ${point.total} - Press ESC to cancel`
+
+    // Progress ring
+    ctx.strokeStyle = 'rgba(76, 175, 80, 0.4)'
+    ctx.lineWidth = 3
+    ctx.beginPath()
+    ctx.arc(screenX, screenY, pointSize + 10, 0, Math.PI * 2)
+    ctx.stroke()
+
+    // Animated progress arc
+    ctx.strokeStyle = '#4CAF50'
+    ctx.lineWidth = 4
+    ctx.lineCap = 'round'
+    ctx.beginPath()
+    ctx.arc(screenX, screenY, pointSize + 10, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * progress), false)
+    ctx.stroke()
+
+    // Main circle
+    ctx.beginPath()
+    ctx.arc(screenX, screenY, pointSize, 0, Math.PI * 2)
+    ctx.fillStyle = '#4CAF50'
+    ctx.fill()
+
+    // Inner white dot
+    ctx.beginPath()
+    ctx.arc(screenX, screenY, 8, 0, Math.PI * 2)
+    ctx.fillStyle = '#ffffff'
+    ctx.fill()
+
+    // Crosshair for precision
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)'
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    // Horizontal line
+    ctx.moveTo(screenX - 15, screenY)
+    ctx.lineTo(screenX - 5, screenY)
+    ctx.moveTo(screenX + 5, screenY)
+    ctx.lineTo(screenX + 15, screenY)
+    // Vertical line
+    ctx.moveTo(screenX, screenY - 15)
+    ctx.lineTo(screenX, screenY - 5)
+    ctx.moveTo(screenX, screenY + 5)
+    ctx.lineTo(screenX, screenY + 15)
+    ctx.stroke()
+
+    // Show remaining time
+    const remainingTime = Math.ceil((duration - elapsed) / 1000)
+    if (remainingTime > 0) {
+      ctx.font = 'bold 16px -apple-system, BlinkMacSystemFont, sans-serif'
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.9)'
+      ctx.textAlign = 'center'
+      ctx.fillText(`${remainingTime}`, screenX, screenY + pointSize + 35)
     }
-    
+
+    // Bottom instructions
+    ctx.font = '14px -apple-system, BlinkMacSystemFont, sans-serif'
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.5)'
+    ctx.textAlign = 'center'
+    ctx.fillText('Keep looking at the dot until it moves', canvas.width / 2, canvas.height - 40)
+    ctx.fillText('Press ESC to cancel calibration', canvas.width / 2, canvas.height - 20)
+
     requestAnimationFrame(drawPoint)
   }
-  
+
   drawPoint()
 }
 
@@ -2295,8 +2556,64 @@ if (document.readyState === 'loading') {
 }
 
 // Load saved preferences
-chrome.storage.local.get(['showGazePoint'], (result) => {
+let showCoordinates = true // Show coordinates by default
+chrome.storage.local.get(['showGazePoint', 'showCoordinates'], (result) => {
   showGazePoint = result.showGazePoint !== false // Default to true
+  showCoordinates = result.showCoordinates !== false // Default to true
 })
 
-console.log('✅ Cogix overlay content script loaded')
+// Add keyboard shortcuts
+document.addEventListener('keydown', (e) => {
+  // Toggle debug overlay (Ctrl+Shift+D)
+  if (e.ctrlKey && e.shiftKey && e.key === 'D') {
+    showDebugOverlay = !showDebugOverlay
+    if (debugOverlay) {
+      debugOverlay.style.display = showDebugOverlay ? 'block' : 'none'
+    }
+    console.log('[Cogix] Debug overlay:', showDebugOverlay ? 'ON' : 'OFF')
+  }
+
+  // Toggle coordinate display (Ctrl+Shift+C)
+  if (e.ctrlKey && e.shiftKey && e.key === 'C') {
+    showCoordinates = !showCoordinates
+    chrome.storage.local.set({ showCoordinates })
+    if (coordsDisplayElement) {
+      coordsDisplayElement.style.display = showCoordinates ? 'block' : 'none'
+    }
+    console.log('[Cogix] Coordinate display:', showCoordinates ? 'ON' : 'OFF')
+  }
+})
+
+// Add keyboard shortcut to toggle debug overlay (Ctrl+Shift+D)
+let showDebugOverlay = true // Start with debug visible to see what's happening
+
+// Check for no-eyes detected periodically
+setInterval(() => {
+  const timeSinceLastGaze = Date.now() - lastGazeDataTime
+  if (timeSinceLastGaze > 500 && !noEyesDetected && showGazePoint) {
+    noEyesDetected = true
+
+    // Hide gaze point when no eyes detected
+    if (gazeOverlayElement) {
+      gazeOverlayElement.style.display = 'none'
+    }
+
+    // Update coordinate display to show no eyes
+    if (coordsDisplayElement && showCoordinates) {
+      coordsDisplayElement.innerHTML = `
+        <div style="color: #ff0">No eyes detected</div>
+        <div style="font-size: 10px; color: #666">❌ Lost tracking</div>
+      `
+      coordsDisplayElement.style.display = 'block'
+    }
+
+    console.log('[Gaze] No eyes detected - hiding gaze point')
+  }
+}, 250)
+
+// Clean up on page unload
+window.addEventListener('beforeunload', () => {
+  screenToViewportMapper.destroy()
+})
+
+console.log('✅ Cogix overlay content script loaded with auto-calibrating mapper')

@@ -25,6 +25,27 @@ export class EyeTrackerManager {
   private constructor() {
     this.initializeTracker()
     this.restoreStateFromStorage()
+    this.setupTabListeners()
+  }
+
+  private setupTabListeners() {
+    // Listen for tab changes to update cache immediately
+    chrome.tabs.onActivated.addListener((activeInfo) => {
+      this.activeTabId = activeInfo.tabId
+      console.log('[EyeTrackerManager] Active tab changed to:', activeInfo.tabId)
+    })
+
+    // Listen for window focus changes
+    chrome.windows.onFocusChanged.addListener((windowId) => {
+      if (windowId !== chrome.windows.WINDOW_ID_NONE) {
+        chrome.tabs.query({ active: true, windowId: windowId }, (tabs) => {
+          if (tabs.length > 0 && tabs[0].id) {
+            this.activeTabId = tabs[0].id
+            this.cachedActiveTab = tabs[0]
+          }
+        })
+      }
+    })
   }
 
   static getInstance(): EyeTrackerManager {
@@ -110,20 +131,26 @@ export class EyeTrackerManager {
       })
 
       this.tracker.on('gazeData', (data: GazeData) => {
+        // Add timestamp for latency tracking using Date.now() for cross-context compatibility
+        const timestampedData = {
+          ...data,
+          backgroundTimestamp: Date.now() // Use Date.now() instead of performance.now()
+        }
         // Broadcast gaze data to all tabs
-        this.broadcastGazeData(data)
+        this.broadcastGazeData(timestampedData)
       })
 
       this.tracker.on('calibrationStarted', async (data: { points: number }) => {
         console.log('Calibration started:', data)
         this.deviceStatus = DeviceStatus.CALIBRATING
-        
+
         // Update centralized state
         await eyeTrackerState.setStatus(DeviceStatus.CALIBRATING)
-        
+
         this.broadcastStatus()
-        
-        // Broadcast the first calibration point
+
+        // Broadcast the first calibration point (top-left)
+        console.log('[EyeTrackerManager] Starting calibration, showing first point at (0.1, 0.1)')
         this.broadcastCalibrationPoint({
           x: 0.1,
           y: 0.1,
@@ -134,32 +161,35 @@ export class EyeTrackerManager {
       
       this.tracker.on('calibrationProgress', (progress: any) => {
         console.log('Calibration progress:', progress)
-        // The HHProvider sends nFinishedNum in the progress data
-        // We need to extract and forward it properly
-        const currentPoint = progress.nFinishedNum || progress.current || progress.point
-        
+
+        // progress.current is already the 0-based index of the point to show
+        // The eye-tracking-core emits current: jsonIris.nFinishedNum
+        // where nFinishedNum=0 means show first point, 1 means show second, etc.
+        const pointIndex = progress.current || 0
+
         // Calibration points are predefined in the library
         const calibrationPoints = [
-          { x: 0.1, y: 0.1 },  // Top-left
-          { x: 0.9, y: 0.1 },  // Top-right
-          { x: 0.5, y: 0.5 },  // Center
-          { x: 0.1, y: 0.9 },  // Bottom-left
-          { x: 0.9, y: 0.9 }   // Bottom-right
+          { x: 0.1, y: 0.1 },  // Index 0: Top-left
+          { x: 0.9, y: 0.1 },  // Index 1: Top-right
+          { x: 0.5, y: 0.5 },  // Index 2: Center
+          { x: 0.1, y: 0.9 },  // Index 3: Bottom-left
+          { x: 0.9, y: 0.9 }   // Index 4: Bottom-right
         ]
-        
+
         // Broadcast calibration progress
         this.broadcastCalibrationProgress({
-          current: currentPoint,
+          current: pointIndex,
           total: progress.total || 5,
-          nFinishedNum: progress.nFinishedNum
+          nFinishedNum: pointIndex
         })
-        
+
         // Broadcast the current calibration point to show
-        if (currentPoint >= 0 && currentPoint < calibrationPoints.length) {
+        if (pointIndex >= 0 && pointIndex < calibrationPoints.length) {
+          console.log(`[EyeTrackerManager] Showing calibration point ${pointIndex + 1} of 5 at (${calibrationPoints[pointIndex].x}, ${calibrationPoints[pointIndex].y})`)
           this.broadcastCalibrationPoint({
-            x: calibrationPoints[currentPoint].x,
-            y: calibrationPoints[currentPoint].y,
-            index: currentPoint,
+            x: calibrationPoints[pointIndex].x,
+            y: calibrationPoints[pointIndex].y,
+            index: pointIndex,
             total: calibrationPoints.length
           })
         }
@@ -329,28 +359,65 @@ export class EyeTrackerManager {
     })
   }
 
+  // Cache the active tab to avoid repeated queries
+  private activeTabId: number | null = null
+  private lastActiveTabQuery: number = 0
+  private cachedActiveTab: chrome.tabs.Tab | null = null
+  private gazeDataQueue: GazeData[] = []
+  private isSending: boolean = false
+
   private broadcastGazeData(data: GazeData): void {
-    // Send to all tabs
-    chrome.tabs.query({}, (tabs) => {
-      tabs.forEach(tab => {
-        if (tab.id) {
-          chrome.tabs.sendMessage(tab.id, {
-            type: 'GAZE_DATA',
-            data: data
-          }).catch(() => {
-            // Ignore errors
-          })
+    // OPTIMIZED: Direct send to cached tab, minimal overhead
+
+    // If we don't have a cached tab, get it once
+    if (!this.activeTabId) {
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        if (tabs.length > 0 && tabs[0].id) {
+          this.activeTabId = tabs[0].id
+          this.cachedActiveTab = tabs[0]
+
+          // Send immediately to newly found tab
+          this.sendToTab(this.activeTabId, data)
         }
       })
-    })
-    
-    // Send to popup if open
-    chrome.runtime.sendMessage({
-      type: 'GAZE_DATA',
-      data: data
-    }).catch(() => {
-      // Ignore if popup not open
-    })
+      return
+    }
+
+    // Send directly to cached tab - no querying, no delays
+    this.sendToTab(this.activeTabId, data)
+
+    // Periodically refresh the active tab (every 500ms)
+    const now = Date.now()
+    if (now - this.lastActiveTabQuery > 500) {
+      this.lastActiveTabQuery = now
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        if (tabs.length > 0 && tabs[0].id) {
+          this.activeTabId = tabs[0].id
+          this.cachedActiveTab = tabs[0]
+        }
+      })
+    }
+  }
+
+  private sendToTab(tabId: number, data: GazeData): void {
+    // Direct send with no error handling for speed
+    try {
+      chrome.tabs.sendMessage(tabId, {
+        type: 'GAZE_DATA',
+        data: data
+      }, () => {
+        // Chrome runtime error check
+        if (chrome.runtime.lastError) {
+          // Tab might be closed or not ready, reset cache
+          this.activeTabId = null
+          this.cachedActiveTab = null
+        }
+      })
+    } catch (e) {
+      // Reset cache on error
+      this.activeTabId = null
+      this.cachedActiveTab = null
+    }
   }
 
   private broadcastCalibrationProgress(progress: { current: number; total: number; nFinishedNum?: number }): void {
